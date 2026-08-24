@@ -1,6 +1,8 @@
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
+// ── LLM calls delegated to provider module ────────────────────────────────
+import { callLLM } from './LLM/provider';  // streamLLM dynamically imported where needed
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -15,30 +17,6 @@ function getSession(sessionId: string) {
 }
 
 // ── LLM call via Groq ─────────────────────────────────────────────────────────
-async function callGroq(messages: Array<{role: string; content: string}>, stream = false) {
-  const apiKey = process.env.GROQ_API_KEY;
-  if (!apiKey) throw new Error('GROQ_API_KEY not set');
-
-  const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
-      messages,
-      max_tokens: 1024,
-      stream,
-    }),
-  });
-
-  if (!resp.ok) {
-    const err = await resp.text();
-    throw new Error(`Groq API error ${resp.status}: ${err}`);
-  }
-
-  return resp;
 }
 
 const SYSTEM_PROMPT = `You are CozanetOS — an AI-native operating system assistant. 
@@ -66,70 +44,16 @@ app.post('/api/chat', async (req, res) => {
   ];
 
   try {
-    const resp = await callGroq(messages, false);
-    const data = await resp.json() as any;
-    const reply = data.choices[0].message.content;
+        // Use streamLLM from provider for streaming responses
+    const { streamLLM } = await import('./LLM/provider');
+    let fullReply = '';
 
-    history.push({ role: 'user', content: message, timestamp: Date.now() });
-    history.push({ role: 'assistant', content: reply, timestamp: Date.now() });
-
-    res.json({ reply, sessionId, memoryUsed: history.length > 2, timestamp: Date.now() });
-  } catch (err: any) {
-    console.error('[CEO] Chat error:', err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// ─── Chat Stream (SSE) ───────────────────────────────────────────────────────
-app.post('/api/chat/stream', async (req, res) => {
-  const { message, sessionId } = req.body;
-  if (!message || !sessionId) return res.status(400).json({ error: 'message and sessionId required' });
-
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.flushHeaders();
-
-  const history = getSession(sessionId);
-  const messages = [
-    { role: 'system', content: SYSTEM_PROMPT },
-    ...history.map(m => ({ role: m.role, content: m.content })),
-    { role: 'user', content: message },
-  ];
-
-  let fullReply = '';
-
-  try {
-    const resp = await callGroq(messages, true);
-    const reader = resp.body!.getReader();
-    const decoder = new TextDecoder();
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      const text = decoder.decode(value);
-      const lines = text.split('\n').filter(l => l.startsWith('data: '));
-
-      for (const line of lines) {
-        const raw = line.slice(6).trim();
-        if (raw === '[DONE]') continue;
-        try {
-          const parsed = JSON.parse(raw);
-          const chunk = parsed.choices?.[0]?.delta?.content;
-          if (chunk) {
-            fullReply += chunk;
-            res.write(`data: ${JSON.stringify({ chunk })}\n\n`);
-          }
-        } catch { /* skip malformed */ }
-      }
+    for await (const chunk of streamLLM(messages)) {
+      fullReply += chunk;
+      res.write(`data: ${JSON.stringify({ chunk })}\n\n`);
     }
 
-    history.push({ role: 'user', content: message, timestamp: Date.now() });
-    history.push({ role: 'assistant', content: fullReply, timestamp: Date.now() });
-
-    res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+    res.write('data: [DONE]\n\n');
     res.end();
   } catch (err: any) {
     console.error('[CEO] Stream error:', err);
